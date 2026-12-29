@@ -11,9 +11,12 @@
 // omacom/omarchy pull request 22443.
 
 #include <IOKit/hid/IOHIDLib.h>
+#include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <xpc/xpc.h>
@@ -31,7 +34,7 @@ enum {
 
 static IOHIDDeviceRef mic;
 static uint8_t inbuf[REPORT], reply[REPORT], seq;
-static int waiting_op, waiting_addr, got;
+static int waiting_op, waiting_addr, waiting_len, got;
 
 static uint16_t crc16(const uint8_t *p, int n) {
     uint16_t c = 0;
@@ -49,7 +52,9 @@ static void on_report(void *ctx, IOReturn r, void *s, IOHIDReportType t, uint32_
     if (n < 12 || n + 2 > len) return;
     if (crc16(b + 2, n - 2) != (b[n] << 8 | b[n + 1])) return;
     if (b[10] != waiting_op) return;
-    if (waiting_op == VALUE && (b[12] != 0x01 || b[13] != 0x0C || b[15] != waiting_addr)) return;
+    // The value sits between the address, which ends at byte 15, and the checksum at byte n.
+    if (waiting_op == VALUE && (n - 16 < waiting_len || b[12] != 0x01 || b[13] != 0x0C ||
+                                b[14] != 0x00 || b[15] != waiting_addr)) return;
     memcpy(reply, b, len < REPORT ? len : REPORT);
     got = 1;
 }
@@ -73,7 +78,7 @@ static int wait_for_reply(void) {
 static int get(int addr, uint8_t *v, int n) {
     uint8_t m[] = {GET, 0x02, 0x01, 0x0C, 0x00, addr};
     for (int tries = 0; tries < 3; tries++) {
-        got = 0; waiting_op = VALUE; waiting_addr = addr;
+        got = 0; waiting_op = VALUE; waiting_addr = addr; waiting_len = n;
         if (send_msg(3, m, sizeof m) && wait_for_reply()) {
             memcpy(v, reply + 16, n);
             return 1;
@@ -86,10 +91,15 @@ static int get(int addr, uint8_t *v, int n) {
 static int set(int addr, const uint8_t *v, int n) {
     uint8_t m[10] = {SET, 0x02, 0x01, 0x0C, 0x00, addr}, ask[] = {GET, 0, 0}, now[4];
     memcpy(m + 6, v, n);
-    got = 0; waiting_op = DONE;
-    if (!send_msg(0, m, 6 + n) || !send_msg(3, ask, sizeof ask)) return 0;
-    wait_for_reply();
-    return get(addr, now, n) && !memcmp(now, v, n);
+    // The mic drops a message that arrives while it is busy, so try up to three times.
+    for (int tries = 0; tries < 3; tries++) {
+        got = 0; waiting_op = DONE;
+        if (!send_msg(0, m, 6 + n) || !send_msg(3, ask, sizeof ask)) return 0;
+        wait_for_reply();
+        if (!get(addr, now, n)) return 0;
+        if (!memcmp(now, v, n)) return 1;
+    }
+    return 0;
 }
 
 static int set1(int addr, uint8_t v) { return set(addr, &v, 1); }
@@ -120,35 +130,60 @@ static void print_light(const Light *l) {
            l->color[1], l->color[2], l->color[3]);
 }
 
-// The saved settings live in ~/Library/Application Support/mv7light/saved.
-static FILE *open_saved(const char *mode) {
+static int same(const Light *a, const Light *b) { return !memcmp(a, b, sizeof *a); }
+
+// Files live in ~/Library/Application Support/mv7light. "saved" holds the settings to
+// restore. The word "pending" at its end means a change started and did not finish, as
+// when the mic is unplugged halfway. The mic's settings are then a mixture, so the next
+// run must not save them.
+static int path_to(const char *name, char *path, size_t size) {
     const char *home = getenv("HOME");
-    char path[1024];
-    if (!home) return NULL;
-    snprintf(path, sizeof path, "%s/Library/Application Support/mv7light", home);
-    if (*mode == 'w') mkdir(path, 0755);
-    strlcat(path, "/saved", sizeof path);
-    return fopen(path, mode);
+    if (!home) return 0;
+    snprintf(path, size, "%s/Library/Application Support/mv7light", home);
+    mkdir(path, 0755);
+    return strlcat(path, "/", size) < size && strlcat(path, name, size) < size;
 }
 
-static int save(const Light *l) {
-    FILE *f = open_saved("w");
+static int save(const Light *l, int pending) {
+    char path[1024], temp[1024];
+    if (!path_to("saved", path, sizeof path) || !path_to("saved.new", temp, sizeof temp)) return 0;
+    FILE *f = fopen(temp, "w");
     if (!f) return 0;
-    int ok = fprintf(f, "%d %d %d %02x%02x%02x\n", l->behavior, l->brightness, l->theme,
-                     l->color[1], l->color[2], l->color[3]) > 0;
-    return fclose(f) == 0 && ok;
+    int ok = fprintf(f, "%d %d %d %02x%02x%02x%s\n", l->behavior, l->brightness, l->theme,
+                     l->color[1], l->color[2], l->color[3], pending ? " pending" : "") > 0;
+    return fclose(f) == 0 && ok && rename(temp, path) == 0;
 }
 
-static Light load(void) {
+// Reads the saved settings, or uses Shure's defaults if there are none.
+static Light load(int *pending) {
     Light l = DEFAULT;
     unsigned b, br, t, r, g, bl;
-    FILE *f = open_saved("r");
+    char path[1024], word[16] = "";
+    *pending = 0;
+    FILE *f = path_to("saved", path, sizeof path) ? fopen(path, "r") : NULL;
     if (!f) return l;
-    if (fscanf(f, "%u %u %u %2x%2x%2x", &b, &br, &t, &r, &g, &bl) == 6 &&
-        b <= 2 && br >= 3 && br <= 6 && t <= 1)
+    if (fscanf(f, "%u %u %u %2x%2x%2x %15s", &b, &br, &t, &r, &g, &bl, word) >= 6 &&
+        b <= 2 && br >= 3 && br <= 6 && t <= 1) {
         l = (Light){b, br, t, {0, r, g, bl}};
+        *pending = !strcmp(word, "pending");
+    }
     fclose(f);
     return l;
+}
+
+// Turns the light off or on. Returns NULL if it worked, or the reason it did not.
+static const char *change(int off, const Light *now) {
+    int pending;
+    Light keep = load(&pending);
+    if (off) {
+        if (!pending && same(now, &OFF)) return NULL;
+        if (!pending && !is_off(now)) keep = *now;
+    } else if (!pending && !is_off(now)) {
+        return NULL;
+    }
+    if (!save(&keep, 1)) return "Could not save the current settings, so nothing was changed.";
+    if (!write_light(off ? &OFF : &keep)) return "The mic did not confirm a setting.";
+    return save(&keep, 0) ? NULL : "The light changed, but the settings file could not be updated.";
 }
 
 // Returns the number of MV7+ mics attached and stores the mic if there is exactly one.
@@ -173,31 +208,20 @@ static long find_mic(void) {
 
 // Tries the command once. Returns NULL if it worked, or the reason it did not.
 static const char *attempt(const char *cmd) {
-    static int saved;  // A retry must not save settings that a failed try half changed.
     long n = find_mic();
-    if (n == 0) return "No Shure MV7+ found.";
+    if (n == 0) return "No Shure MV7+ found. Check that it is connected by USB.";
     if (n > 1) return "More than one MV7+ found. Unplug all but one.";
     const char *error = NULL;
     Light now;
     if (IOHIDDeviceOpen(mic, kIOHIDOptionsTypeNone)) {
         CFRelease(mic);
-        return "Could not open the mic.";
+        return "Could not open the mic. Quit any Shure software and try again.";
     }
     IOHIDDeviceRegisterInputReportCallback(mic, inbuf, REPORT, on_report, NULL);
     IOHIDDeviceScheduleWithRunLoop(mic, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
 
-    if (!read_light(&now)) {
-        error = "The mic did not answer.";
-    } else if (!strcmp(cmd, "off")) {
-        if (!is_off(&now) && !saved) {
-            if (save(&now)) saved = 1;
-            else error = "Could not save the current settings, so nothing was changed.";
-        }
-        if (!error && !write_light(&OFF)) error = "The mic did not confirm a setting.";
-    } else if (!strcmp(cmd, "on") && is_off(&now)) {
-        Light l = load();
-        if (!write_light(&l)) error = "The mic did not confirm a setting.";
-    }
+    if (!read_light(&now)) error = "The mic did not answer.";
+    else if (strcmp(cmd, "status")) error = change(!strcmp(cmd, "off"), &now);
     if (!error && !read_light(&now)) error = "The mic did not answer.";
     if (!error) print_light(&now);
 
@@ -207,23 +231,61 @@ static const char *attempt(const char *cmd) {
     return error;
 }
 
+// Lets one copy of the program talk to the mic at a time. Two at once would take each
+// other's replies.
+static const char *attempt_alone(const char *cmd) {
+    char path[1024];
+    int fd = path_to("lock", path, sizeof path) ? open(path, O_CREAT | O_RDWR, 0644) : -1;
+    if (fd < 0) return "Could not write to ~/Library/Application Support/mv7light.";
+    flock(fd, LOCK_EX);
+    const char *error = attempt(cmd);
+    close(fd);
+    return error;
+}
+
+static void usage(FILE *f) {
+    fprintf(f, "Turns the light on a Shure MV7+ microphone off or on.\n\n"
+               "  mv7light off      turn the light off\n"
+               "  mv7light on       bring back the light as it was\n"
+               "  mv7light status   show the current setting\n\n"
+               "Add --wait to keep trying for up to 60 seconds.\n");
+}
+
 int main(int argc, char **argv) {
     const char *cmd = argc > 1 ? argv[1] : "";
     int wait = argc == 3 && !strcmp(argv[2], "--wait");
+    if (!strcmp(cmd, "--help") || !strcmp(cmd, "-h") || !strcmp(cmd, "help")) {
+        usage(stdout);
+        return 0;
+    }
     if ((strcmp(cmd, "status") && strcmp(cmd, "off") && strcmp(cmd, "on")) ||
         argc > 3 || (argc == 3 && !wait)) {
-        fprintf(stderr, "usage: mv7light status | off | on [--wait]\n");
+        usage(stderr);
         return 2;
     }
-    // launchd starts the program again and again until it takes the plug-in event.
-    if (wait)
-        xpc_set_event_stream_handler("com.apple.iokit.matching",
-            dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(xpc_object_t e) { (void)e; });
+    if (!wait) {
+        const char *error = attempt_alone(cmd);
+        if (error) fprintf(stderr, "%s\n", error);
+        return error != NULL;
+    }
 
-    CFAbsoluteTime end = CFAbsoluteTimeGetCurrent() + (wait ? 60 : 0);
+    // launchd starts the program again and again until it takes the plug-in event. An
+    // event that arrives while the program runs means the mic was plugged in again, so
+    // the program repeats the command.
+    static atomic_int plugged;
+    xpc_set_event_stream_handler("com.apple.iokit.matching",
+        dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
+        ^(xpc_object_t e) { (void)e; atomic_fetch_add(&plugged, 1); });
+    sleep(1);
+
     const char *error;
-    while ((error = attempt(cmd)) && CFAbsoluteTimeGetCurrent() < end) sleep(1);
+    int seen;
+    do {
+        seen = atomic_load(&plugged);
+        CFAbsoluteTime end = CFAbsoluteTimeGetCurrent() + 60;
+        while ((error = attempt_alone(cmd)) && CFAbsoluteTimeGetCurrent() < end) sleep(1);
+        sleep(1);
+    } while (atomic_load(&plugged) != seen);
     if (error) fprintf(stderr, "%s\n", error);
-    if (wait) sleep(1);
     return error != NULL;
 }

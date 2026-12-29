@@ -10,24 +10,63 @@ PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG="$HOME/Library/Logs/mv7light.log"
 DOMAIN="gui/$(id -u)"
 
-launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+SAVED="$HOME/Library/Application Support/mv7light"
 
-if [ "${1:-}" = "--uninstall" ]; then
-    [ -x "$BIN" ] && "$BIN" on || true
-    rm -f "$PLIST" "$BIN" "$LOG" "$HOME/Library/Application Support/mv7light/saved"
-    rmdir "$HOME/Library/Application Support/mv7light" 2>/dev/null || true
-    echo "Removed mv7light."
-    exit 0
+# launchctl can return before the old job is gone, and loading the new one then fails.
+stop_agent() {
+    launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+    for _ in {1..50}; do
+        launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || return 0
+        sleep 0.2
+    done
+    echo "macOS did not stop the old copy of mv7light. Log out, log in, and try again." >&2
+    exit 1
+}
+
+if [ "$(uname)" != Darwin ]; then
+    echo "mv7light works only on a Mac." >&2
+    exit 1
 fi
+if [ "$(id -u)" = 0 ]; then
+    echo "Run this without sudo. mv7light installs for your account only." >&2
+    exit 1
+fi
+
+case "${1:-}" in
+    "") ;;
+    --uninstall)
+        stop_agent
+        rm -f "$PLIST"
+        if [ -x "$BIN" ] && ! "$BIN" on; then
+            echo "mv7light will no longer run by itself, but the light was not restored." >&2
+            echo "Plug in the mic and run ./install.sh --uninstall again to restore it." >&2
+            echo "If you no longer have the mic, delete $BIN and $SAVED." >&2
+            exit 1
+        fi
+        rm -f "$BIN" "$LOG" "$SAVED/saved" "$SAVED/saved.new" "$SAVED/lock"
+        rmdir "$SAVED" 2>/dev/null || true
+        echo "Removed mv7light and restored the light."
+        exit 0
+        ;;
+    *)
+        echo "Use ./install.sh to install or ./install.sh --uninstall to remove." >&2
+        exit 2
+        ;;
+esac
 
 if ! xcode-select -p >/dev/null 2>&1; then
     echo "mv7light needs Apple's command line tools. Run xcode-select --install, then run this again." >&2
     exit 1
 fi
 
+# Build first, so a failed build leaves a working copy alone.
 cd "$(dirname "$0")"
 mkdir -p "$HOME/.local/bin" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
-clang -O2 -Wall -o "$BIN" mv7light.c -framework IOKit -framework CoreFoundation
+NEW="$BIN.new"
+trap 'rm -f "$NEW"' EXIT
+clang -O2 -Wall -o "$NEW" mv7light.c -framework IOKit -framework CoreFoundation
+stop_agent
+mv -f "$NEW" "$BIN"
 
 # 5357 and 4121 are the USB vendor and product numbers of the MV7+.
 cat > "$PLIST" <<XML
@@ -72,8 +111,9 @@ XML
 plutil -lint -s "$PLIST"
 launchctl bootstrap "$DOMAIN" "$PLIST"
 
-echo "Installed. The light turns off at login and whenever the mic is plugged in."
+echo "Installed. If the mic is plugged in, its light goes off in a few seconds."
+echo "From now on the light turns off at login and whenever you plug the mic in."
 case ":$PATH:" in
-    *":$HOME/.local/bin:"*) ;;
-    *) echo "Terminal does not search ~/.local/bin, so run the program as $BIN." ;;
+    *":$HOME/.local/bin:"*) echo "To bring the light back, run: mv7light on" ;;
+    *) echo "To bring the light back, run: ~/.local/bin/mv7light on" ;;
 esac
